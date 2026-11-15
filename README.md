@@ -45,7 +45,9 @@ More: [methods](docs/methods.md#training).
 
 ## Results
 
-> **The model performs best on in-distribution data.** Part of the external drop comes from the two datasets labelling the hippocampus differently, not only from model error.
+> **The model performs best on in-distribution data.** Part of the external drop comes from the two datasets labelling the hippocampus differently which means less training datasets variety (also in this case :taining datasets do not have the inner edge of the hippocampus)
+
+**This table: the 3D U-Net, single run** (trained once on the 70% training split; MLflow alias `unet_single`). The model in production (`champion`) is now the 3D U-Net 5-fold ensemble, which scores higher externally (0.853); it, the cross-validation folds and the random position models are in the "All models compared" table below.
 
 | Test set | Scored as | Dice | NSD (1 mm) | Cases |
 |---|---|---|---|---|
@@ -58,35 +60,34 @@ More: [methods](docs/methods.md#training).
 
 *One dot per case; the bar and the number are the mean. Compare the external groups with the MSD whole hippocampus (0.897): the figure's MSD group is the mean of the two parts.*
 
-**Error analysis** (the worst 10 cases per test set, sorted by their biggest error type):
+**Error analysis** (the worst 10 cases per test set, plain predictions, 3D U-Net single run and 3D U-Net ensemble):
 
-| Error type | External (worst 10) | MSD test (worst 10) |
-|---|---:|---:|
-| Outline too wide (over-segmentation of the main piece) | 6 | 7 |
-| False-positive islands | 2 | 0 |
-| Under-segmentation | 2 | 3 |
-| Anterior/posterior split errors | 0 (not measurable) | 0 |
-| Complete failures (Dice < 0.5) | 0 | 0 |
+- **The outline is the main error, not failures:** in both models most of the worst cases have an outline that is too wide (external 6 of 10 single run, 7 of 10 ensemble; MSD test 7 of 10 in both), the rest mostly miss tissue. No case fails outright (worst external Dice 0.742 single run, 0.808 ensemble).
+- **The ensemble removes the islands:** stray pieces away from the hippocampus drop from 0.61 to 0.15 ml per worst external case, and no worst case is mainly islands any more (2 of 10 for the single run). Its total error there falls by a third (2.27 → 1.54 ml).
+- **What stays is a labelling difference:** the too-wide outline (0.91 → 0.76 ml) and the missed tissue (chunks 0.33 → 0.27 ml, subiculum and medial tail) remain, because every model learned MSD's narrower hippocampus; averaging them can't add it.
+- **In distribution nothing changes** (MSD test 0.97 vs 0.99 ml of error per worst case), and anterior/posterior split errors are never the main error.
+- **Left and right hippocampus behave the same:** the worst 10 external cases come from both sides (4 left / 6 right single run, 6 / 4 ensemble).
 
-So the boundary of the outline matters most. No case fails outright (worst external Dice 0.742).
+Bucket counts and error volumes per model: [error analysis](docs/results.md#error-analysis-3d-u-net-single-run-and-3d-u-net-ensemble).
 
-**All models compared** (whole hippocampus; cross-validation rows are mean ± SD over 5 fold models, each scored on the same test sets):
+**All models compared** (whole hippocampus; cross-validation rows are mean ± SD over 5 fold models, each scored on the same test sets; best value per column in bold):
 
-| Model | MSD test Dice | MSD test NSD | External Dice, atlas box | External, largest piece | External, MSD-style box + largest piece |
+| Model | MSD test Dice | MSD test NSD | External Dice, atlas box | External Dice, largest piece | External Dice, MSD-style box + largest piece |
 |---|---:|---:|---:|---:|---:|
-| 3D U-Net, single run (main model) | 0.897 | 0.959 | 0.811 | 0.840 | 0.843 |
+| 3D U-Net, single run (`unet_single`) | 0.897 | 0.959 | 0.811 | 0.840 | 0.843 |
 | 3D U-Net, 5-fold cross-validation | 0.897 ± 0.001 | 0.958 ± 0.001 | 0.831 ± 0.016 | 0.853 ± 0.004 | 0.858 ± 0.003 |
 | Random position, 5-fold cross-validation | 0.896 ± 0.001 | 0.955 ± 0.002 | 0.826 ± 0.011 | 0.853 ± 0.001 | 0.859 ± 0.001 |
-| **3D U-Net, 5-fold ensemble** (folds' probabilities averaged; one model) | 0.898 | 0.960 | **0.853** | 0.859 | 0.862 |
-| Random position, 5-fold ensemble (folds' probabilities averaged; one model) | 0.898 | 0.958 | 0.851 | 0.858 | 0.861 |
+| **3D U-Net, 5-fold ensemble** (folds' probabilities averaged; one model; production, `champion`) | **0.898** | **0.960** | **0.853** | **0.859** | **0.862** |
+| Random position, 5-fold ensemble (folds' probabilities averaged; one model) | **0.898** | 0.958 | 0.851 | 0.858 | 0.861 |
 
 In distribution all models are equal (MSD test, mean of anterior and posterior: 0.874 single run, 0.874 and 0.873 for the two ensembles). **Averaging the five fold models is what helps on external data**, not the random position training:
 
-- **3D U-Net single run → 3D U-Net ensemble:** plain external Dice 0.811 → 0.853, 48 of 50 hippocampi better (Wilcoxon p < 0.001). The averaged models leave fewer stray islands (keeping only the largest piece adds just 0.006 Dice to the ensemble, against 0.029 to the single run) and draw a less wide outline (median predicted/true volume 1.05 vs 1.09).
-- **3D U-Net ensemble vs random position ensemble:** equal, or slightly in favour of the 3D U-Net ensemble (plain box 0.853 vs 0.851, p = 0.04; with the largest piece p = 0.59). The random position model's advantage is its steadiness when the box moves (below), which ensembling already gives.
+- **3D U-Net single run → 3D U-Net ensemble:** plain external Dice 0.811 → 0.853, a mean paired difference of +0.042 Dice; 48 of 50 hippocampi better (Wilcoxon p < 0.001). The averaged models leave fewer stray islands (keeping only the largest piece adds just 0.006 Dice to the ensemble, against 0.029 to the single run) and draw a less wide outline (median predicted/true volume 1.05 vs 1.09).
+- **3D U-Net ensemble vs random position ensemble:** equal, or slightly in favour of the 3D U-Net ensemble (plain box 0.853 vs 0.851, mean difference −0.003, p = 0.04; with the largest piece −0.000, p = 0.59). The random position model's advantage is its steadiness when the box moves (below), which ensembling already gives.
+- **Left vs right hippocampus:** no difference on the external data (ensemble Dice 0.855 left vs 0.852 right, p = 0.77; single run 0.807 vs 0.815, p = 0.49). [Details](docs/results.md#left-hippocampus-vs-right-hippocampus-external).
 - **Single runs carry chance:** the fold models score higher externally than the single run (0.831 ± 0.016 vs 0.811), so one run's external number can be off by about that much.
 
-NSD, volume errors, ICC and Bland–Altman plots per model, and the paired tests: [results](docs/results.md#cross-validation). NSD, volume errors, ICC and Bland–Altman plots per model: [results](docs/results.md#cross-validation).
+NSD, volume errors, ICC and Bland–Altman plots per model, and the paired tests: [results](docs/results.md#cross-validation).
 
 Full results, the per-part figure and all tables: [results](docs/results.md).
 
@@ -158,7 +159,7 @@ An intended-use statement and an ISO 14971-style risk table, based on this proje
 ## Limitations
 
 - **Incomplete training labels:** MSD's labels leave out the inner edge of the hippocampus, so the model misses 15–18% of the external hippocampus.
-- **No external dataset with MSD's labels:** the anterior/posterior split can't be checked outside MSD.
+- **The anterior/posterior split is untested outside MSD:** the model predicts the anterior (head) and posterior (body and tail) hippocampus, but no public dataset was found whose labels follow MSD Task04's protocol, so outside MSD only the whole hippocampus is scored. The only other check is ASHS, an automatic tool with its own boundary (model vs ASHS Dice anterior 0.80, posterior 0.74, on 4 hippocampi), not a ground truth. Judging the split needs radiologist or clinician input.
 - **Possible overlap between training and test:** the split is by file, and 22 of 39 test cases may have the other side of the same person in training.
 - **Sensitive to the crop:** the model depends on how the scan is cropped.
 - **Small evidence base:** one training seed so far, one external site, and 4 hippocampi in the ASHS check.
@@ -168,9 +169,10 @@ All limitations with numbers: [limitations](docs/limitations.md).
 ## Future work
 
 1. **Whole-hippocampus labels:** train on a dataset with whole-hippocampus labels on whole-head scans, using patch-based training for the GPU limit.
-2. **Serve the 3D U-Net ensemble:** it is the best-scoring model (external 0.853, MSD unchanged); the API still serves the single run as its default.
+2. **Serve the 3D U-Net ensemble:** it is the best-scoring model (external 0.853, MSD unchanged) and is now the registered production model (MLflow alias `champion`); it goes live with the next API build.
 3. **Second external dataset:** a fresh one that stays untouched until the final model.
-4. **Uncertainty and quality flags:** to flag poor cases automatically, using the dropout the model already has.
+4. **Expert check of the anterior/posterior split:** a radiologist or neuroanatomist labels the head/body boundary on a sample of external scans with a written protocol (for example the uncal apex, a common landmark), ideally two raters to measure their own agreement, and rates whether the model's boundary is acceptable. That gives a reference for the split and the size of normal rater disagreement to compare the model against.
+5. **Uncertainty and quality flags:** to flag poor cases automatically, using the dropout the model already has.
 
 ## Quick start
 
@@ -189,7 +191,7 @@ All commands, the run folder contents and the project structure: [usage](docs/us
 1. **In distribution the model works well:** whole-hippocampus Dice 0.897 and NSD 0.959 on 39 held-out MSD cases.
 2. **Externally it drops to 0.811:** mainly because MSD's labels leave out tissue that the external labels include. An independent tool confirmed this.
 3. **Averaging five fold models recovers part of it:** a 5-fold ensemble reaches 0.853 externally (48 of 50 better) with in-distribution results unchanged; random position training adds nothing on top.
-4. **Cropping fixes islands, not missing tissue:** cropping and position training remove islands, but the missed chunks stay the same (0.31 ml per hippocampus; not yet measured for the ensembles).
+4. **Cropping fixes islands, not missing tissue:** cropping and position training remove islands, but the missed chunks stay the same (0.31 ml per hippocampus). Ensembling doesn't fix it either: in the worst 10 external cases it cuts islands from 0.61 to 0.15 ml, while missed chunks stay at 0.27 ml (0.33 for the single run; all 50 not yet measured).
 5. **Next:** training labels that cover the whole hippocampus.
 
 Results on two small datasets; one seed per run, five folds per experiment.

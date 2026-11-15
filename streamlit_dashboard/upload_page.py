@@ -14,7 +14,11 @@ Visitors without a scan can pick an example instead (hippo.examples: two MSD cro
 crops of one MNI-HISUB25 subject, read from the bucket). Examples come with their manual labels, so the page
 also scores each model against them (Dice) and draws the label as its own row of slices (and in the 3D view)
 above the predictions, with the same plane sliders; MNI-HISUB25 labels are subfields and keep their own
-colours. An uploaded scan has no ground truth, so there Dice is only agreement between models.
+colours. The label's volumes are shown next to each model's (anterior and posterior for MSD; only the whole for
+subfield labels), and Colour = Errors draws each model against the label as in compare_slices.py (green correct,
+yellow wrong part, blue missed, red extra; whole hippocampus only for subfields), in the slices and in 3D (correct
+see-through). An uploaded scan has no ground truth, so there Dice is only agreement between models and Errors is
+greyed out.
 
 Unlike the research page (compare_slices.py), it needs no data/, runs/ or PyTorch. Research use only, not for
 diagnosis.
@@ -36,15 +40,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 import nibabel as nib
+import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
 from hippo import api_client, examples
-from hippo.slices import VIEWS, Scan, legend_html, mm_per_px, surfaces
+from hippo.slices import ERRORS, VIEWS, Scan, error_map, legend_html, mm_per_px, rgb_colours, surfaces
 
 CROP, MNI = "Hippocampus crop", "Whole brain in MNI space"
 MAX_MB = 30  # the API's limit (Cloud Run takes at most 32 MiB per request)
 LIGHT = dict(ambient=0.45, diffuse=0.8, specular=0.25, roughness=0.6)
+ERROR_COLOURS = rgb_colours(ERRORS)  # green correct, yellow wrong part, blue missed, red extra (as compare_slices.py)
+SEE_THROUGH = {"correct": 0.15}      # in the 3D errors view, so missed, extra and wrong part stand out
 
 
 def drawable(scan: nib.Nifti1Image, mask: nib.Nifti1Image) -> Scan:
@@ -89,11 +96,21 @@ def model_label(m: dict) -> str:
     return f"{m['key']}: {m['name']} ({m['combination']}) · {m['version']}" + (" · default" if m["default"] else "")
 
 
-def figure_3d(scan: Scan) -> go.Figure:
-    """Rotatable surfaces of each labelled part (anterior/posterior, or a label's subfields), in world mm."""
+def label_volumes(scan: Scan, parts: bool) -> dict:
+    """A manual label's volumes in ml: anterior and posterior for MSD labels, else only the whole (subfields)."""
+    ml = float(np.prod(scan.spacing)) / 1000
+    if parts:
+        return {"anterior": float((scan.labels == 1).sum()) * ml, "posterior": float((scan.labels == 2).sum()) * ml}
+    return {"whole": float((scan.labels > 0).sum()) * ml}
+
+
+def figure_3d(scan: Scan, labels: np.ndarray | None = None, colours: dict | None = None) -> go.Figure:
+    """Rotatable surfaces of each labelled part (the scan's own mask, or e.g. an error map), in world mm."""
+    labels, colours = (scan.labels, scan.colours) if labels is None else (labels, colours)
     traces = [go.Mesh3d(x=v[:, 0], y=v[:, 1], z=v[:, 2], i=f[:, 0], j=f[:, 1], k=f[:, 2], color=c, name=name,
-                        showlegend=True, lighting=LIGHT, hovertemplate=f"<b>{name}</b><extra></extra>")
-              for name, c, v, f in surfaces(scan.labels, scan.spacing, scan.origin, scan.colours)]
+                        opacity=SEE_THROUGH.get(name, 1.0), showlegend=True, lighting=LIGHT,
+                        hovertemplate=f"<b>{name}</b><extra></extra>")
+              for name, c, v, f in surfaces(labels, scan.spacing, scan.origin, colours)]
     fig = go.Figure(traces)
     fig.update_layout(height=420, margin=dict(l=0, r=0, t=0, b=0), legend=dict(orientation="h", y=0),
                       scene=dict(aspectmode="data", xaxis_title="x: L → R (mm)", yaxis_title="y: P → A (mm)",
@@ -232,24 +249,38 @@ else:
     st.caption(f"Dice here is agreement with the reference model ({reference}), not accuracy: there is no ground "
                "truth for an uploaded scan. Volumes in ml; a whole-brain scan's volumes are in MNI space.")
 
-if shown.get("label"):  # an example scan: its manual label is the ground truth
-    truth = api_client.read_scan(shown["label"])
+truth, parts = None, shown.get("parts", True)
+if shown.get("label"):  # an example scan: its manual label is the ground truth (examples are crops: same grid)
+    if ("truth", side) not in shown["scans"]:
+        shown["scans"][("truth", side)] = truth_for(shown["scan"], shown["label"])
+    truth = shown["scans"][("truth", side)]
+    label = api_client.read_scan(shown["label"])
+    volumes = label_volumes(truth, parts)
     scored = []
     for k, h in picked.items():
-        dice = api_client.accuracy(api_client.mask_image(h), truth, shown["parts"])
-        scored.append({"Model": k} | {f"Dice, {part}": round(v, 3) for part, v in dice.items()})
+        dice = api_client.accuracy(api_client.mask_image(h), label, parts)
+        scored.append({"Model": k} | {f"Dice, {part}": round(v, 3) for part, v in dice.items()}
+                      | {f"{part.capitalize()} (ml)": round(h["volumes_ml"][part], 2) for part in volumes})
     st.subheader("Against the manual label")
-    st.dataframe(scored, hide_index=True, alt=f"Dice of each model against the manual label of {shown['example']}")
-    st.caption(f"{shown['example']}: Dice against its manual label (1 = perfect overlap). "
-               + ("" if shown["parts"] else "This label is in subfields, not anterior/posterior, so only the whole "
-                                            "hippocampus is scored; its protocol includes tissue the MSD labels "
-                                            "leave out, so expect lower Dice than in distribution."))
+    for col, (part, ml) in zip(st.columns(3), volumes.items()):
+        col.metric(f"Manual label, {part}", f"{ml:.2f} ml")
+    st.dataframe(scored, hide_index=True, alt=f"Dice and volumes of each model against the manual label of "
+                                              f"{shown['example']}")
+    st.caption(f"{shown['example']}: Dice against its manual label (1 = perfect overlap), and each model's volumes "
+               "next to the label's. "
+               + ("" if parts else "This label is in subfields, not anterior/posterior, so only the whole "
+                                   "hippocampus is scored and measured; its protocol includes tissue the MSD labels "
+                                   "leave out, so expect lower Dice than in distribution."))
 
 with st.sidebar:
     st.header("Display")
+    colour = st.radio("Colour", ["Labels", "Errors"], horizontal=True, disabled=truth is None,
+                      help="Errors compares each model with the manual label (example scans only): green = correct, "
+                           "yellow = wrong part, blue = missed, red = extra")
+    errors = colour == "Errors" and truth is not None
     opacity = st.slider("Mask opacity", 0.0, 1.0, 0.5, 0.05)
     size = st.slider("Size (px)", 160, 480, 240 if len(order) > 1 else 280, 20)
-    show_truth = bool(shown.get("label")) and st.toggle(
+    show_truth = truth is not None and st.toggle(
         "Show the manual label", value=True,
         help="The example's ground truth, drawn above the models' predictions with the same plane sliders")
     st.header("Planes")
@@ -258,45 +289,54 @@ with st.sidebar:
     for view_name, axis, _, _ in VIEWS:
         pos[axis] = st.slider(view_name, 0, base.data.shape[axis] - 1, base.start[axis], key=f"pos{axis}::{side}")
 
-truth = None
-if show_truth:  # examples are crops, so the label lies on the same grid as the predictions
-    if ("truth", side) not in shown["scans"]:
-        shown["scans"][("truth", side)] = truth_for(shown["scan"], shown["label"])
-    truth = shown["scans"][("truth", side)]
+# Errors: each model's mask against the manual label (whole hippocampus only for subfield labels)
+overlays = {k: (error_map(scans[k].labels, truth.labels, parts), ERROR_COLOURS) if errors else (None, None)
+            for k in order}
 
 scale = mm_per_px(base.data.shape, base.spacing, size)
-if truth is not None:
-    truth_ml = float((truth.labels > 0).sum()) * float(truth.spacing.prod()) / 1000
-    st.markdown(f"**Manual label (ground truth)** · whole {truth_ml:.2f} ml · " + legend_html(truth.colours),
-                unsafe_allow_html=True)
+if errors:
+    st.markdown("**Errors against the manual label:** " + legend_html(ERROR_COLOURS), unsafe_allow_html=True)
+if show_truth:
+    st.markdown("**Manual label (ground truth)** · "
+                + " · ".join(f"{part} {ml:.2f} ml" for part, ml in volumes.items()) + " · "
+                + legend_html(truth.colours), unsafe_allow_html=True)
     for col, view in zip(st.columns(3), VIEWS):
         col.image(truth.render(view, pos, opacity=opacity, scale=scale), caption=view[0],
                   alt=f"{view[0]} slice of {shown['example']} with its manual label")
 for k in order:
     h = picked[k]
     if len(order) > 1 or truth is not None:
-        st.markdown(f"**{k}** · {results[k]['model']['name']} · whole {h['volumes_ml']['whole']:.2f} ml"
+        st.markdown(f"**{k}** · {results[k]['model']['name']} · "
+                    + " · ".join(f"{part} {h['volumes_ml'][part]:.2f} ml" for part in (volumes if truth is not None
+                                                                                       else ["whole"]))
                     + (f" · :orange[needs review: {'; '.join(h['qc']['flags'])}]" if h["qc"]["needs_review"] else ""))
+    labels, colours = overlays[k]
     for col, view in zip(st.columns(3), VIEWS):
-        col.image(scans[k].render(view, pos, opacity=opacity, scale=scale), caption=view[0],
-                  alt=f"{view[0]} slice of the uploaded scan with the hippocampus predicted by {k}")
+        col.image(scans[k].render(view, pos, opacity=opacity, scale=scale, labels=labels, colours=colours),
+                  caption=view[0], alt=f"{view[0]} slice of the uploaded scan with the hippocampus predicted by {k}"
+                                       + (", coloured by errors against the manual label" if errors else ""))
     st.download_button(f"Download the {k} mask (.nii.gz)", api_client.mask_bytes(h),
                        file_name=f"{stem}_{side.split()[0]}_{k}_mask.nii.gz", mime="application/gzip",
                        icon=":material/download:", key=f"download::{k}::{side}")
-subfields = truth is not None and not shown.get("parts", True)
-st.caption("Orange = anterior, blue = posterior. "
+subfields = truth is not None and not parts
+st.caption(("Errors against the manual label: green = correct, yellow = wrong part (anterior drawn as posterior or "
+            "the other way round), blue = missed, red = extra. " if errors else "Orange = anterior, blue = posterior. ")
            + ("The manual label is in subfields (gold = CA1-3, green = subiculum, orchid = CA4-DG; names inferred "
-              "from the atlas), so compare its outline, not its colours, with the predictions. " if subfields else "")
+              "from the atlas), so compare its outline, not its colours, with the predictions"
+              + (", and errors are for the whole hippocampus (no wrong part). " if errors else ". ") if subfields else "")
            + "Radiological orientation, as in 3D Slicer: the patient's right is on the screen's left in the axial and "
              "coronal views. " + base.describe(pos))
 
 if st.toggle("3D view"):
-    panels = ([("Manual label", truth)] if truth is not None else []) + [(k, scans[k]) for k in order]
+    if errors:
+        st.caption("Errors: correct is see-through, so missed (blue), extra (red) and wrong part (yellow) stand out.")
+    panels = ([("Manual label", truth, None, None)] if show_truth else []) + [(k, scans[k], *overlays[k])
+                                                                             for k in order]
     for start in range(0, len(panels), 3):
-        for col, (title, scan) in zip(st.columns(3), panels[start:start + 3]):
+        for col, (title, scan, labels, colours) in zip(st.columns(3), panels[start:start + 3]):
             with col:
                 st.markdown(f"**{title}**")
-                st.plotly_chart(figure_3d(scan), key=f"3d::{title}::{side}",
+                st.plotly_chart(figure_3d(scan, labels, colours), key=f"3d::{title}::{side}::{errors}",
                                 alt=f"Rotatable 3D surfaces of the hippocampus: {title}")
 
 st.caption("Research use only, not for diagnosis.")

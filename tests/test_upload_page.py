@@ -148,16 +148,32 @@ def test_example_scan_is_offered_and_scored(tmp_path, monkeypatch):
     at.run()
     assert not at.exception
     scored = next(d.value for d in at.dataframe if "Dice, whole" in d.value.columns)
-    assert list(scored.columns) == ["Model", "Dice, whole", "Dice, anterior", "Dice, posterior"]  # MSD: parts too
+    assert list(scored.columns) == ["Model", "Dice, whole", "Dice, anterior", "Dice, posterior",
+                                    "Anterior (ml)", "Posterior (ml)"]                       # MSD: parts too
     assert 0 <= scored["Dice, whole"][0] <= 1
+
+    # the label's own volumes: anterior and posterior only, matching its voxels
+    import nibabel as nib
+    import numpy as np
+    lab = nib.load(tmp_path / "examples" / "msd_008" / "label.nii.gz")
+    ml = np.prod(lab.header.get_zooms()[:3]) / 1000
+    want = {p: f"{(np.asarray(lab.dataobj) == v).sum() * ml:.2f} ml" for p, v in (("anterior", 1), ("posterior", 2))}
+    assert {m.label: m.value for m in at.metric if m.label.startswith("Manual")} == {"Manual label, anterior": want["anterior"],
+                                                     "Manual label, posterior": want["posterior"]}
+    header = next(m.value for m in at.markdown if "Manual label (ground truth)" in m.value)
+    assert f"anterior {want['anterior']}" in header and "whole" not in header
 
     # the manual label is drawn as its own row above the prediction, and in the 3D view
     assert len(at.get("image")) == 6                                         # 3 views x (label + model)
-    assert any("Manual label (ground truth)" in m.value for m in at.markdown)
     next(t for t in at.toggle if t.label == "3D view").set_value(True).run()
     assert not at.exception and len(at.get("plotly_chart")) == 2
+
+    # Errors colours each model against the label, in the slices and in 3D
+    next(r for r in at.radio if r.label == "Colour").set_value("Errors").run()
+    assert not at.exception and any("Errors against the manual label" in m.value for m in at.markdown)
+    assert len(at.get("image")) == 6 and len(at.get("plotly_chart")) == 2
     next(t for t in at.toggle if t.label == "Show the manual label").set_value(False).run()
-    assert not at.exception and len(at.get("image")) == 3
+    assert not at.exception and len(at.get("image")) == 3 and len(at.get("plotly_chart")) == 1
 
 
 def test_subfield_label_keeps_its_own_colours(tmp_path, monkeypatch):
@@ -180,7 +196,19 @@ def test_subfield_label_keeps_its_own_colours(tmp_path, monkeypatch):
     assert "CA1-3" in header and "subiculum" in header                      # the subfield legend
     assert any("label is in subfields" in c.value for c in at.caption)
     scored = next(d.value for d in at.dataframe if "Dice, whole" in d.value.columns)
-    assert list(scored.columns) == ["Model", "Dice, whole"]                  # whole only for subfield labels
+    assert list(scored.columns) == ["Model", "Dice, whole", "Whole (ml)"]    # whole only for subfield labels
+    assert [m.label for m in at.metric if m.label.startswith("Manual")] == ["Manual label, whole"]
+    next(r for r in at.radio if r.label == "Colour").set_value("Errors").run()
+    assert not at.exception and any("no wrong part" in c.value for c in at.caption)
+
+
+def test_errors_need_a_label(tmp_path, monkeypatch):
+    """An upload has no ground truth, so the Errors colouring is offered but greyed out."""
+    monkeypatch.setenv("HIPPO_API_URL", "http://testserver")
+    at = AppTest.from_file(PAGE, default_timeout=30)
+    at.session_state["shown"] = _result(tmp_path, "crop")
+    at.run()
+    assert not at.exception and next(r for r in at.radio if r.label == "Colour").disabled
 
 
 def test_examples_unavailable_keeps_uploads(monkeypatch, tmp_path):

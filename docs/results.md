@@ -87,20 +87,35 @@ Each experiment's five fold models with their class probabilities averaged voxel
 | MNI-HISUB25, atlas box | largest piece | whole | 0.858 | 0.857 | 0.187 | 4.1 | 0.759 |
 | MNI-HISUB25, MSD-style box | largest piece | whole | 0.861 | 0.862 | 0.155 | 3.3 | 0.788 |
 
-**Which change brings the gain**, paired per case (Dice; MSD test is the mean of anterior and posterior):
+**Which change brings the gain**, paired per case (Dice; MSD test is the mean of anterior and posterior; mean difference = second model minus first, averaged over the same cases; p from the Wilcoxon signed-rank test):
 
-| Test set | 3D U-Net single run | 3D U-Net ensemble | Single → ensemble: better / worse, p | Random position ensemble | 3D U-Net ens. → random position ens.: better / worse, p |
+| Test set | 3D U-Net single run | 3D U-Net ensemble | Single → ensemble: mean difference; better / worse, p | Random position ensemble | 3D U-Net ens. → random position ens.: mean difference; better / worse, p |
 |---|---:|---:|---:|---:|---:|
-| MNI-HISUB25, atlas box | 0.811 | 0.853 | 48 / 2, < 0.001 | 0.851 | 17 / 33, 0.039 |
-| MNI-HISUB25, atlas box + largest piece | 0.840 | 0.859 | 44 / 6, < 0.001 | 0.858 | 24 / 26, 0.59 |
-| MNI-HISUB25, MSD-style box + largest piece | 0.843 | 0.862 | 45 / 5, < 0.001 | 0.861 | 19 / 31, 0.26 |
-| MSD test | 0.874 | 0.874 | 20 / 19, 0.93 | 0.873 | 17 / 22, 0.43 |
+| MNI-HISUB25, atlas box | 0.811 | 0.853 | +0.042; 48 / 2, < 0.001 | 0.851 | −0.003; 17 / 33, 0.039 |
+| MNI-HISUB25, atlas box + largest piece | 0.840 | 0.859 | +0.019; 44 / 6, < 0.001 | 0.858 | −0.000; 24 / 26, 0.59 |
+| MNI-HISUB25, MSD-style box + largest piece | 0.843 | 0.862 | +0.019; 45 / 5, < 0.001 | 0.861 | −0.001; 19 / 31, 0.26 |
+| MSD test | 0.874 | 0.874 | +0.000; 20 / 19, 0.93 | 0.873 | −0.002; 17 / 22, 0.43 |
 
 - **Ensembling is the gain.** Averaging the five 3D U-Net fold models lifts plain external Dice from 0.811 to 0.853 (48 of 50 better). The averaged prediction has fewer stray islands (keeping only the largest piece adds 0.006 Dice to it, against 0.029 to the single run) and a less wide outline (median predicted/true volume 1.05, against 1.09).
 - **Random position training adds nothing on top.** The two ensembles are equal, or slightly in favour of the 3D U-Net ensemble on the plain box (0.853 vs 0.851, p = 0.04). The random position ensemble's volumes are a little closer externally (median ratio 1.03, ICC 0.672 vs 0.637), the 3D U-Net ensemble's in distribution (ICC 0.853 vs 0.800).
 - **In distribution nothing changes** (all p > 0.4).
 - **Best model:** the 3D U-Net 5-fold ensemble, by a small margin, with no extra training setting. The README still names the single run as the main model, and the API serves it by default.
 - **Not a clean external test:** several decisions (the random position experiment, the largest piece) were made after looking at the external errors, so these external numbers aren't fully independent.
+
+### Left hippocampus vs right hippocampus (external)
+
+MNI-HISUB25 has both hippocampi of each of the 25 people, so the external results can be split by side (MSD records no side). Paired per person: right hippocampus minus left hippocampus, Wilcoxon signed-rank test.
+
+| Model | Setting | Left hippocampus: Dice / NSD | Right hippocampus: Dice / NSD | Right − left Dice (right better in) | p |
+|---|---|---:|---:|---:|---:|
+| 3D U-Net, single run | atlas box | 0.807 / 0.776 | 0.815 / 0.778 | +0.007 (13 of 25) | 0.49 |
+| 3D U-Net, single run | atlas box + largest piece | 0.839 / 0.827 | 0.841 / 0.824 | +0.002 (14 of 25) | 0.96 |
+| 3D U-Net, 5-fold ensemble | atlas box | 0.855 / 0.852 | 0.852 / 0.844 | −0.002 (13 of 25) | 0.77 |
+| 3D U-Net, 5-fold ensemble | atlas box + largest piece | 0.860 / 0.862 | 0.858 / 0.855 | −0.002 (12 of 25) | 0.69 |
+
+- **No difference between the left and right hippocampus** in either model (all p > 0.4, differences of at most 0.007 Dice).
+- **The over-segmentation is the same on both sides:** median predicted/true volume 1.09 for both hippocampi with the single run, 1.05 for both with the ensemble.
+- **The worst 10 external cases come from both sides:** 4 left and 6 right hippocampi for the single run, 6 left and 4 right for the ensemble. Error types per side over all 50 hippocampi are not yet measured (the error analysis keeps only the worst 10).
 
 ## Experiments
 
@@ -166,28 +181,33 @@ External Dice depends on where the crop box sits around the hippocampus, because
 
 So the remaining external gap comes from what the training labels contain, not from where the crop is cut.
 
-## Error analysis of the 3D U-Net
+## Error analysis: 3D U-Net single run and 3D U-Net ensemble
 
-The worst 10 cases per test set (lowest whole-hippocampus Dice, plain prediction), with each case's wrong voxels split into groups and the case put in the bucket with the most (`python -m hippo.errors --run runs/baseline`; a case with Dice below 0.5 would be a complete failure).
+The worst 10 cases per test set (lowest whole-hippocampus Dice, plain prediction), with each case's wrong voxels split into groups and the case put in the bucket with the most (`python -m hippo.errors --run runs/baseline` and `--run runs/baseline/ensemble`; a case with Dice below 0.5 would be a complete failure). The two models' worst 10 are not all the same cases, so compare the counts and volumes, not case by case.
 
-| Bucket | MNI-HISUB25, worst 10 | MSD test, worst 10 |
-|---|---:|---:|
-| Over-segmentation of the main piece (outline too wide) | 6 | 7 |
-| False-positive islands | 2 | 0 |
-| Under-segmentation (at the boundary or as missed chunks) | 2 | 3 |
-| Anterior/posterior split | 0 (not measurable: no parts in the labels) | 0 |
-| Complete failure (domain shift) | 0 | 0 |
+| Bucket | MNI-HISUB25, single run | MNI-HISUB25, ensemble | MSD test, single run | MSD test, ensemble |
+|---|---:|---:|---:|---:|
+| Over-segmentation of the main piece (outline too wide) | 6 | 7 | 7 | 7 |
+| False-positive islands | 2 | 0 | 0 | 0 |
+| Under-segmentation (at the boundary or as missed chunks) | 2 | 3 | 3 | 3 |
+| Anterior/posterior split | 0 (not measurable: no parts in the labels) | 0 (not measurable) | 0 | 0 |
+| Complete failure (domain shift) | 0 | 0 | 0 | 0 |
+| Dice range of the worst 10 | 0.742–0.788 | 0.808–0.843 | 0.815–0.879 | 0.814–0.882 |
 
-Share of all wrong voxels in those cases:
+Wrong voxels in those cases, mean ml per case (share of all wrong voxels):
 
-| Error type | MNI-HISUB25 | MSD test |
-|---|---:|---:|
-| Over-segmentation of the main piece | 40% | 51% |
-| Islands | 27% | 0% |
-| Missed at the boundary | 18% | 34% |
-| Missed as whole chunks | 15% | 9% |
-| Anterior/posterior split | — | 6% |
+| Error type | MNI-HISUB25, single run | MNI-HISUB25, ensemble | MSD test, single run | MSD test, ensemble |
+|---|---:|---:|---:|---:|
+| Over-segmentation of the main piece | 0.91 (40%) | 0.76 (49%) | 0.50 (51%) | 0.53 (54%) |
+| Islands | 0.61 (27%) | 0.15 (10%) | 0.00 (0%) | 0.00 (0%) |
+| Missed at the boundary | 0.42 (18%) | 0.36 (23%) | 0.33 (34%) | 0.31 (32%) |
+| Missed as whole chunks | 0.33 (15%) | 0.27 (18%) | 0.09 (9%) | 0.08 (8%) |
+| Anterior/posterior split | — | — | 0.06 (6%) | 0.06 (6%) |
+| All wrong voxels | 2.27 | 1.54 | 0.97 | 0.99 |
 
-- **The boundary matters most:** the outline is too wide or stops short; islands come second on external data, and no case fails completely (worst external Dice 0.742, s16_L).
+- **The boundary matters most:** the outline is too wide or stops short. No case fails completely (worst external Dice 0.742, s16_L, for the single run; 0.808, s08_R, for the ensemble).
+- **The ensemble removes most islands** on external data (0.61 → 0.15 ml per worst case; no worst case is mainly islands any more), so its total error there falls by a third (2.27 → 1.54 ml).
+- **What stays is the outline:** too wide (0.76 ml) and missed tissue (0.36 + 0.27 ml) remain the ensemble's main errors. The missed chunks (subiculum, medial tail) are tissue the MSD labels leave out, so averaging models trained on them can't add it.
+- **In distribution nothing changes** (0.97 vs 0.99 ml per worst case).
 - **Over-segmentation** is a fifth bucket, added so that no error is hidden. On external data part of it may be a labelling difference (the model's front edge reaches about 4 mm past the external label).
 - **The split** can only be measured on MSD, where it is 6% of the error and never the main bucket.
