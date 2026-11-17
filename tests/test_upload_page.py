@@ -51,6 +51,16 @@ def test_before_an_upload(monkeypatch):
     assert at.button[0].label == "Segment" and at.button[0].disabled                  # nothing uploaded yet
     assert "Research use only" in at.caption[0].value
     assert not next(t for t in at.toggle if t.label == "Largest piece only").disabled  # offered for crops too
+    rules = next(e for e in at.expander if e.label == "What can I upload?").markdown[0].value
+    assert "T1-weighted" in rules and "NIfTI" in rules and "MNI space" in rules
+
+
+def test_upload_rules_match_the_api():
+    """The page writes the API's limits out (no torch in its image); they must stay the same numbers."""
+    from hippo import api
+    source = Path(PAGE).read_text()
+    lo, hi = api.VOXEL_MM
+    assert f"{lo}–{hi} mm" in source and f"at most {api.MAX_CROP} voxels" in source
 
 
 def test_crop_result(tmp_path, monkeypatch):
@@ -167,11 +177,20 @@ def test_example_scan_is_offered_and_scored(tmp_path, monkeypatch):
     assert len(at.get("image")) == 6                                         # 3 views x (label + model)
     next(t for t in at.toggle if t.label == "3D view").set_value(True).run()
     assert not at.exception and len(at.get("plotly_chart")) == 2
+    # the manual label as a grey ghost in the model's 3D view (on by default), not in the label's own panel
+    import json
+    names = [[t.get("name") for t in json.loads(c.proto.spec)["data"]] for c in at.get("plotly_chart")]
+    assert "manual label" not in names[0] and "manual label" in names[1]
+    next(t for t in at.toggle if t.label == "Manual label as a grey ghost").set_value(False).run()
+    assert not at.exception and "manual label" not in [t.get("name") for t in
+                                                       json.loads(at.get("plotly_chart")[1].proto.spec)["data"]]
+    next(t for t in at.toggle if t.label == "Manual label as a grey ghost").set_value(True).run()
 
     # Errors colours each model against the label, in the slices and in 3D
     next(r for r in at.radio if r.label == "Colour").set_value("Errors").run()
     assert not at.exception and any("Errors against the manual label" in m.value for m in at.markdown)
     assert len(at.get("image")) == 6 and len(at.get("plotly_chart")) == 2
+    assert not any(t.label == "Manual label as a grey ghost" for t in at.toggle)   # Errors shows missed tissue instead
     next(t for t in at.toggle if t.label == "Show the manual label").set_value(False).run()
     assert not at.exception and len(at.get("image")) == 3 and len(at.get("plotly_chart")) == 1
 

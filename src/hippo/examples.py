@@ -2,11 +2,11 @@
 
 Four hippocampus crops, stored in the bucket (gs://BUCKET/examples/) and read by the page at run time
 (HIPPO_EXAMPLES_URI), so they can change without rebuilding the page:
-  - hippocampus_008 (MSD test) and hippocampus_007 (MSD validation): a possible left/right pair. MSD records
-    neither side nor subject; files 2k-1 and 2k probably are one person's two sides, but that is a guess. No
-    MSD test case has its partner in test, so this pair has one test and one validation case: neither was
-    used to train the weights (validation only chose the checkpoint). 008 is near the test mean (anterior
-    Dice 0.894, posterior 0.917 for the 3D U-Net).
+  - hippocampus_008 and hippocampus_135: two MSD test crops (held out: never used to train the weights or to
+    choose the checkpoint). 008 is near the test mean (anterior Dice 0.894, posterior 0.917 for the 3D U-Net
+    single run); 135 is the test case of the README figures (0.913 / 0.886). MSD records no side or subject.
+    (Until 2026-11-17 the second crop was hippocampus_007, a validation case and 008's possible partner; the
+    user chose test cases only.)
   - s03_L and s03_R (MNI-HISUB25): one person's left and right hippocampus, atlas-box crops as hippo.external
     makes them. Their labels are subfields, not anterior/posterior, so only the whole hippocampus is scored.
 
@@ -36,17 +36,17 @@ HISUB_LICENCE = ("MNI-HISUB25 (Kulaga-Yoskovitz et al., Scientific Data 2015, NI
 # Paths are relative to the data folder (defaults.DATA_DIR)
 EXAMPLES = [
     {"key": "msd_008", "title": "MSD hippocampus_008 (test case)", "dataset": "MSD Task04", "split": "test",
-     "side": "not recorded (possible partner: msd_007)", "parts": True, "kind": "crop",
+     "side": "not recorded", "parts": True, "kind": "crop",
      "image": "Task04_Hippocampus/imagesTr/hippocampus_008.nii.gz",
      "label": "Task04_Hippocampus/labelsTr/hippocampus_008.nii.gz",
-     "note": "In distribution: a held-out MSD test crop. MSD doesn't record the side; files 007 and 008 are probably "
-             "one person's two sides.", "licence": MSD_LICENCE},
-    {"key": "msd_007", "title": "MSD hippocampus_007 (validation case)", "dataset": "MSD Task04", "split": "validation",
-     "side": "not recorded (possible partner: msd_008)", "parts": True, "kind": "crop",
-     "image": "Task04_Hippocampus/imagesTr/hippocampus_007.nii.gz",
-     "label": "Task04_Hippocampus/labelsTr/hippocampus_007.nii.gz",
-     "note": "In distribution: an MSD validation crop (not trained on; it helped choose the checkpoint). Probably the "
-             "other side of hippocampus_008.", "licence": MSD_LICENCE},
+     "note": "In distribution: a held-out MSD test crop, never used for training. MSD doesn't record the side.",
+     "licence": MSD_LICENCE},
+    {"key": "msd_135", "title": "MSD hippocampus_135 (test case)", "dataset": "MSD Task04", "split": "test",
+     "side": "not recorded", "parts": True, "kind": "crop",
+     "image": "Task04_Hippocampus/imagesTr/hippocampus_135.nii.gz",
+     "label": "Task04_Hippocampus/labelsTr/hippocampus_135.nii.gz",
+     "note": "In distribution: another held-out MSD test crop, never used for training. MSD doesn't record the side.",
+     "licence": MSD_LICENCE},
     {"key": "s03_L", "title": "MNI-HISUB25 s03, left (external)", "dataset": "MNI-HISUB25", "split": "external test",
      "side": "left", "parts": False, "kind": "crop",
      "image": "external/imagesTr/s03_L.nii.gz", "label": "external/labelsTr/s03_L.nii.gz",

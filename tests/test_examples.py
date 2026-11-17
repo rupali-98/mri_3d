@@ -34,9 +34,11 @@ def test_missing_source_says_which(tmp_path):
 
 
 def test_the_real_list():
-    """Two MSD crops (one test case), and one external subject's left and right side."""
+    """Two MSD test crops (only test cases: nothing the model trained on or chose its checkpoint with), and one
+    external subject's left and right side."""
     by_key = {e["key"]: e for e in examples.EXAMPLES}
-    assert by_key["msd_008"]["split"] == "test" and by_key["msd_007"]["split"] == "validation"
+    assert [k for k, e in by_key.items() if e["dataset"] == "MSD Task04"] == ["msd_008", "msd_135"]
+    assert all(e["split"] in ("test", "external test") for e in examples.EXAMPLES)
     assert by_key["s03_L"]["side"] == "left" and by_key["s03_R"]["side"] == "right"
     assert all(e["kind"] == "crop" for e in examples.EXAMPLES)
     assert json.dumps(examples.EXAMPLES)                                     # the manifest can hold it

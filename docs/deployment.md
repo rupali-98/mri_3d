@@ -307,15 +307,15 @@ scores each model against the label (Dice) and draws the label as its own row of
 with the same plane sliders, and in the 3D view ("Show the manual label" in the sidebar; MNI-HISUB25 labels keep
 their subfield colours). They live in the bucket, so they can change without a rebuild:
 
-| Example | Data | Why | 3D U-Net Dice (champion) |
+| Example | Data | Why | 3D U-Net single run Dice (`unet_single`, checked locally) |
 |---|---|---|---|
 | `msd_008` | MSD test case | in distribution, held out | anterior 0.894, posterior 0.917, whole 0.916 |
-| `msd_007` | MSD validation case | probably the other side of 008 (MSD records no side) | anterior 0.910, posterior 0.890, whole 0.922 |
+| `msd_135` | MSD test case | in distribution, held out; the test case of the README figures | anterior 0.913, posterior 0.887, whole 0.913 |
 | `s03_L` | MNI-HISUB25, left | external, side known | whole 0.796 (subfield labels: whole only) |
 | `s03_R` | MNI-HISUB25, right | the same person's right side | whole 0.846 |
 
-No MSD test case has its possible partner in test, so the pair is one test and one validation case; neither was
-trained on. Licences, shown next to each example: MSD CC BY-SA 4.0; MNI-HISUB25 CC BY-NC-SA 3.0 (non-commercial,
+All four are test cases: the two MSD crops are from the held-out test split, the s03 crops from the external
+test set; none was used for training or for choosing the checkpoint. Licences, shown next to each example: MSD CC BY-SA 4.0; MNI-HISUB25 CC BY-NC-SA 3.0 (non-commercial,
 with attribution). The Dice values were checked locally with the champion package through the API code.
 
 ```bash

@@ -17,7 +17,8 @@ above the predictions, with the same plane sliders; MNI-HISUB25 labels are subfi
 colours. The label's volumes are shown next to each model's (anterior and posterior for MSD; only the whole for
 subfield labels), and Colour = Errors draws each model against the label as in compare_slices.py (green correct,
 yellow wrong part, blue missed, red extra; whole hippocampus only for subfields), in the slices and in 3D (correct
-see-through). An uploaded scan has no ground truth, so there Dice is only agreement between models and Errors is
+see-through). In the 3D view (Labels colour) each model's panel also draws the manual label as a faint grey ghost,
+as compare_slices.py does ("Manual label as a grey ghost", on by default). An uploaded scan has no ground truth, so there Dice is only agreement between models and Errors is
 greyed out.
 
 Unlike the research page (compare_slices.py), it needs no data/, runs/ or PyTorch. Research use only, not for
@@ -49,6 +50,23 @@ from hippo.slices import ERRORS, VIEWS, Scan, error_map, legend_html, mm_per_px,
 
 CROP, MNI = "Hippocampus crop", "Whole brain in MNI space"
 MAX_MB = 30  # the API's limit (Cloud Run takes at most 32 MiB per request)
+# What the API accepts (hippo.api.check_image: 0.8-1.25 mm voxels, crops at most 128 voxels per side); written out
+# here because the page's image has no torch and can't import hippo.api
+UPLOAD_RULES = f"""
+- **Sequence:** T1-weighted MRI, 3D (one volume). Not T2, FLAIR, diffusion, functional or CT: the model has only seen T1.
+- **Format:** NIfTI, `.nii` or `.nii.gz`, up to {MAX_MB} MB. DICOM isn't accepted; convert it first (e.g. with
+  `dcm2niix`).
+- **Voxel size:** about 1 mm (0.8–1.25 mm on every axis), as in the training data. High-resolution scans (e.g. 0.4 mm)
+  must be resampled to 1 mm first.
+- **One of two kinds of scan** (pick it under *Scan type*):
+  - **Hippocampus crop:** a box around one hippocampus, about 35 × 50 × 35 voxels as in MSD Task04 (at most 128 voxels
+    per side). This is what the model works best on.
+  - **Whole brain in MNI space:** a whole-brain T1 already registered to MNI space at 1 mm. The page cuts out both
+    hippocampi with fixed atlas boxes, so a scan that isn't in MNI space gives wrong results; the page can't check this.
+- **Data:** public or de-identified research scans only, never identifiable patient data. Nothing is stored.
+
+Scans that don't fit (not 3D, wrong voxel size, crop too large, brain not MNI-shaped) are refused with a message.
+"""
 LIGHT = dict(ambient=0.45, diffuse=0.8, specular=0.25, roughness=0.6)
 ERROR_COLOURS = rgb_colours(ERRORS)  # green correct, yellow wrong part, blue missed, red extra (as compare_slices.py)
 SEE_THROUGH = {"correct": 0.15}      # in the 3D errors view, so missed, extra and wrong part stand out
@@ -104,13 +122,23 @@ def label_volumes(scan: Scan, parts: bool) -> dict:
     return {"whole": float((scan.labels > 0).sum()) * ml}
 
 
-def figure_3d(scan: Scan, labels: np.ndarray | None = None, colours: dict | None = None) -> go.Figure:
-    """Rotatable surfaces of each labelled part (the scan's own mask, or e.g. an error map), in world mm."""
+def figure_3d(scan: Scan, labels: np.ndarray | None = None, colours: dict | None = None,
+              ghost: np.ndarray | None = None) -> go.Figure:
+    """Rotatable surfaces of each labelled part (the scan's own mask, or e.g. an error map), in world mm.
+
+    ghost: a manual label drawn as one faint grey surface around the prediction, as in compare_slices.py.
+    """
     labels, colours = (scan.labels, scan.colours) if labels is None else (labels, colours)
     traces = [go.Mesh3d(x=v[:, 0], y=v[:, 1], z=v[:, 2], i=f[:, 0], j=f[:, 1], k=f[:, 2], color=c, name=name,
                         opacity=SEE_THROUGH.get(name, 1.0), showlegend=True, lighting=LIGHT,
                         hovertemplate=f"<b>{name}</b><extra></extra>")
               for name, c, v, f in surfaces(labels, scan.spacing, scan.origin, colours)]
+    if ghost is not None:
+        traces += [go.Mesh3d(x=v[:, 0], y=v[:, 1], z=v[:, 2], i=f[:, 0], j=f[:, 1], k=f[:, 2], color="#8c8c8c",
+                             opacity=0.15, name="manual label", showlegend=True,
+                             hovertemplate="<b>manual label</b><extra></extra>")
+                   for _, _, v, f in surfaces((ghost > 0).astype(int), scan.spacing, scan.origin,
+                                              {1: ("manual label", "grey")})]
     fig = go.Figure(traces)
     fig.update_layout(height=420, margin=dict(l=0, r=0, t=0, b=0), legend=dict(orientation="h", y=0),
                       scene=dict(aspectmode="data", xaxis_title="x: L → R (mm)", yaxis_title="y: P → A (mm)",
@@ -151,6 +179,8 @@ with st.sidebar:
     else:
         upload = st.file_uploader("T1 scan (NIfTI)", type=["nii", "gz"], max_upload_size=MAX_MB,
                                   help="One 1 mm T1-weighted scan, .nii or .nii.gz, up to 30 MB")
+        with st.expander("What can I upload?"):
+            st.markdown(UPLOAD_RULES)
         kind = st.segmented_control("Scan type", [CROP, MNI], default=CROP, required=True,
                                     help="A crop around one hippocampus (about 35 × 50 × 35 voxels, as in MSD), or a "
                                          "whole-brain scan already registered to MNI space (both sides are segmented)")
@@ -328,15 +358,24 @@ st.caption(("Errors against the manual label: green = correct, yellow = wrong pa
              "coronal views. " + base.describe(pos))
 
 if st.toggle("3D view"):
+    ghost = truth is not None and not errors and st.toggle(
+        "Manual label as a grey ghost", value=True,
+        help="The manual label as a faint grey surface in each model's 3D view, so you can see where the prediction "
+             "is too wide or too narrow (Labels colour only; Errors already shows missed tissue in blue)")
     if errors:
         st.caption("Errors: correct is see-through, so missed (blue), extra (red) and wrong part (yellow) stand out.")
-    panels = ([("Manual label", truth, None, None)] if show_truth else []) + [(k, scans[k], *overlays[k])
-                                                                             for k in order]
+    elif ghost:
+        st.caption("Grey see-through surface = the manual label; drag to rotate and look for coloured parts poking "
+                   "out of it (too wide) or grey parts with no colour inside (missed).")
+    panels = ([("Manual label", truth, None, None, None)] if show_truth else []) + [
+        (k, scans[k], *overlays[k], truth.labels if ghost else None) for k in order]
     for start in range(0, len(panels), 3):
-        for col, (title, scan, labels, colours) in zip(st.columns(3), panels[start:start + 3]):
+        for col, (title, scan, labels, colours, faint) in zip(st.columns(3), panels[start:start + 3]):
             with col:
                 st.markdown(f"**{title}**")
-                st.plotly_chart(figure_3d(scan, labels, colours), key=f"3d::{title}::{side}::{errors}",
-                                alt=f"Rotatable 3D surfaces of the hippocampus: {title}")
+                st.plotly_chart(figure_3d(scan, labels, colours, faint),
+                                key=f"3d::{title}::{side}::{errors}::{bool(faint is not None)}",
+                                alt=f"Rotatable 3D surfaces of the hippocampus: {title}"
+                                    + (", with the manual label as a faint grey ghost" if faint is not None else ""))
 
 st.caption("Research use only, not for diagnosis.")
