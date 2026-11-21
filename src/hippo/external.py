@@ -30,13 +30,23 @@ first prediction's bounding box (largest piece) plus the median margin of the ru
 MSD training crops on every side (about 5-6 mm), so the box size varies per case as
 in MSD. The margins come from MSD only; no external labels place the box.
 
-Outputs in <run>/external/ (<run>/external_largest/ with --largest-piece;
+With --resolution hres, the scan is the subject's separate high-resolution T1 (0.6 mm acquisition,
+stored at 0.4 mm in MNI) with its 0.4 mm labels, both resampled to the 1 mm atlas grid the model expects
+(image: Gaussian anti-aliasing + linear; labels: nearest neighbour), then cropped with the same atlas box.
+It is a second acquisition of the same 25 people, not a new population. --resample picks the image method
+(gaussian_linear = the default above; linear = no anti-aliasing; bspline = anti-aliasing + cubic B-spline,
+clipped to the input range; area = block average of the 0.4 mm voxels each 1 mm voxel covers); other than the
+default, crops go to data/external_hres_<method>/ and results to <run>/external_hres_<method>/.
+
+Outputs in <run>/external/ (<run>/external_largest/ with --largest-piece; <run>/external_hres[_<method>][_largest]/ with --resolution hres;
 <run>/external_recentred[_largest]/ with --recentre; <run>/external_msd_crop[_largest]/ with --msd-crop):
-    metrics_external.csv   one row per hemisphere: Dice, NSD (whole hippocampus), volumes
+    metrics_external.csv   one row per hemisphere: Dice, NSD, HD95 (whole hippocampus), volumes
                            (--largest-piece adds pieces = pieces before, removed_ml = volume removed;
                            --recentre and --msd-crop add recentred and moved_mm, moved_x/y/z_mm = how far the
                            box centre moved from the atlas box; --msd-crop adds crop_x/y/z_mm = box size)
-    summary_external.json  mean, median, std, and how the boxes were placed
+    summary_external.json  mean, median, std, volume agreement (absolute and relative error, ICC,
+                           Bland-Altman bias and limits) and how the boxes were placed; also added to the
+                           run's MLflow run as <folder>.<metric>, tagged with the post-processing and box
   crops in data/external_recentred/{first_pass,recentred}/ or data/external_msd_crop/{first_pass,msd_crop}/
 
 Usage:
@@ -45,6 +55,8 @@ Usage:
     python -m hippo.external --src data/mri_dataset --run runs/baseline --largest-piece
     python -m hippo.external --src data/mri_dataset --run runs/baseline --recentre --largest-piece
     python -m hippo.external --src data/mri_dataset --run runs/baseline --msd-crop --largest-piece
+    python -m hippo.external --src data/mri_dataset --run runs/baseline --resolution hres [--largest-piece]
+    python -m hippo.external --src data/mri_dataset --run runs/baseline --resolution hres --resample area
 """
 from __future__ import annotations
 
@@ -57,18 +69,17 @@ import numpy as np
 import torch
 import yaml
 from monai.data import DataLoader, Dataset
-from monai.metrics import compute_dice, compute_surface_dice
-from monai.networks.utils import one_hot
 from scipy import ndimage
 
-from . import defaults
+from . import defaults, ensemble, tracking
 from .data import eval_transforms
-from .model import build_model
+from .metrics import summarise, whole_metrics
 from .train import spacing_from_affine
 
 OUT_DIR = "data/external"
 RECENTRED_OUT = "data/external_recentred"
 MSD_CROP_OUT = "data/external_msd_crop"
+HRES_OUT = "data/external_hres"
 # MSD crops are 30-43 x 40-59 x 24-47 voxels at ~1 mm. Slightly larger here so that, despite
 # subject-to-subject variation around the atlas centre, every hippocampus keeps a margin to the
 # edge as in MSD (40x56x48 cut some off). Divisible by 8 for the U-Net.
@@ -104,11 +115,98 @@ def world_box(img: nib.Nifti1Image, lo_mm, hi_mm) -> tuple[slice, ...]:
     return tuple(slice(max(int(s), 0), min(int(e), n)) for s, e, n in zip(start, stop, img.shape[:3]))
 
 
-def prepare(src: str, out: str = OUT_DIR, subjects: list[str] | None = None, image: str = "t1w_standard",
+def anti_alias(data: np.ndarray, img: nib.Nifti1Image, ref: nib.Nifti1Image) -> np.ndarray:
+    """Gaussian smoothing before the voxels get bigger (sigma = (factor - 1) / 2 voxels, as skimage's anti_aliasing)."""
+    factor = np.array(ref.header.get_zooms()[:3]) / np.array(img.header.get_zooms()[:3])
+    if (factor > 1).any():
+        data = ndimage.gaussian_filter(data, sigma=np.maximum(factor - 1, 0) / 2)
+    return data
+
+
+def overlap_weights(n_in: int, n_out: int, scale: float, offset: float) -> np.ndarray:
+    """(n_out, n_in) weights: the share of each output voxel covered by each input voxel along one axis.
+
+    Output voxel j covers input positions scale * j + offset +- |scale| / 2 (in input voxels); input voxel k
+    covers k +- 0.5. Rows are normalised over the part inside the input; a row outside it stays 0.
+    """
+    centre = scale * np.arange(n_out) + offset
+    lo, hi = centre - abs(scale) / 2, centre + abs(scale) / 2
+    k = np.arange(n_in)
+    w = np.clip(np.minimum(hi[:, None], k + 0.5) - np.maximum(lo[:, None], k - 0.5), 0, None)
+    total = w.sum(1, keepdims=True)
+    return np.divide(w, total, out=np.zeros_like(w), where=total > 0).astype(np.float32)
+
+
+def area_average(data: np.ndarray, m: np.ndarray, shape: tuple) -> np.ndarray:
+    """Block average onto an axis-aligned coarser grid: each output voxel = the volume-weighted mean of the
+    input voxels it overlaps (exact for non-integer factors such as 2.5). `m` maps output to input voxels."""
+    if not np.allclose(m[:3, :3], np.diag(np.diag(m[:3, :3])), atol=1e-6):
+        raise ValueError("area resampling needs axis-aligned grids (the affines differ by more than scale + shift)")
+    out = data
+    for axis in range(3):  # separable: one small matrix product per axis keeps memory near one volume
+        w = overlap_weights(data.shape[axis], shape[axis], m[axis, axis], m[axis, 3])
+        out = np.moveaxis(np.tensordot(w, out, axes=(1, axis)), 0, axis)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+RESAMPLE = ("gaussian_linear", "linear", "bspline", "area")  # image methods of to_grid; labels: nearest neighbour
+
+
+def to_grid(img: nib.Nifti1Image, ref: nib.Nifti1Image, label: bool = False,
+            method: str = "gaussian_linear") -> nib.Nifti1Image:
+    """`img` resampled onto `ref`'s grid by world position. Labels: nearest neighbour. Images (`method`):
+    gaussian_linear = Gaussian anti-aliasing when the voxels get bigger, then linear; linear = linear only;
+    bspline = the same anti-aliasing, then cubic B-spline, clipped to the input's range (no ringing);
+    area = block average over the input voxels each output voxel covers (axis-aligned grids only)."""
+    if method not in RESAMPLE:
+        raise ValueError(f"unknown resampling {method!r}; choose from {RESAMPLE}")
+    data = np.asarray(img.dataobj, dtype=np.float32)
+    m = np.linalg.inv(img.affine) @ ref.affine  # ref voxel -> img voxel
+    shape = ref.shape[:3]
+    if label:
+        out = ndimage.affine_transform(data, m[:3, :3], m[:3, 3], output_shape=shape, order=0, mode="constant")
+        return nib.Nifti1Image(np.rint(out).astype(np.int16), ref.affine)
+    if method == "area":
+        return nib.Nifti1Image(area_average(data, m, shape), ref.affine)
+    lo, hi = float(data.min()), float(data.max())
+    if method in ("gaussian_linear", "bspline"):
+        data = anti_alias(data, img, ref)
+    if method == "bspline":  # prefilter in float32 here; scipy's own prefilter would make a float64 copy
+        data = ndimage.spline_filter(data, order=3, output=np.float32, mode="mirror")
+        out = ndimage.affine_transform(data, m[:3, :3], m[:3, 3], output_shape=shape, order=3, mode="constant",
+                                       prefilter=False, output=np.float32)
+        return nib.Nifti1Image(np.clip(out, lo, hi), ref.affine)
+    out = ndimage.affine_transform(data, m[:3, :3], m[:3, 3], output_shape=shape, order=1, mode="constant",
+                                   output=np.float32)
+    return nib.Nifti1Image(out, ref.affine)
+
+
+def hres_name(resample: str = "gaussian_linear") -> str:
+    """Folder name of a high-resolution evaluation: external_hres for the default resampling, else
+    external_hres_<method> (the same name is used for the crops in data/ and the results in <run>/)."""
+    return "external_hres" if resample == "gaussian_linear" else f"external_hres_{resample}"
+
+
+def subject_files(src: Path, s: str, side: str, resolution: str, ref: nib.Nifti1Image, cache: dict,
+                  resample: str = "gaussian_linear"):
+    """(image, label) of one subject and side on the atlas grid. "standard" = the 1 mm T1 and labels as stored;
+    "hres" = the separate high-resolution T1 (0.4 mm in MNI, resampled with `resample`) and its 0.4 mm labels
+    (nearest neighbour), both on the 1 mm grid."""
+    if resolution == "standard":
+        return (nib.load(src / s / f"{s}_t1w_standard_defaced_MNI.nii.gz"),
+                nib.load(src / s / f"{s}_hippolabels_t1w_standard_{side}_MNI.nii.gz"))
+    if s not in cache:  # the image is shared by both sides; resample it once
+        cache[s] = to_grid(nib.load(src / s / f"{s}_t1w_hires_defaced_MNI.nii.gz"), ref, method=resample)
+    return cache[s], to_grid(nib.load(src / s / f"{s}_hippolabels_hres_{side}_MNI.nii.gz"), ref, label=True)
+
+
+def prepare(src: str, out: str = OUT_DIR, subjects: list[str] | None = None, resolution: str = "standard",
             shift: list[tuple[int, float]] = (), centres: dict[str, np.ndarray] | None = None,
-            bounds: dict[str, tuple] | None = None) -> list[dict]:
+            bounds: dict[str, tuple] | None = None, resample: str = "gaussian_linear") -> list[dict]:
     """Crop every subject's left and right hippocampus; returns the case list (image, label, coverage,
     centre_mm = world position of the box centre).
+
+    resample: how the high-resolution image is brought to 1 mm (resolution "hres" only; see to_grid).
 
     shift: (world axis 0/1/2 = x/y/z, mm) pairs move the box so the hippocampus sits that far towards
     +x (right), +y (anterior) or +z (superior) inside the crop (archive/shift.py --external); several
@@ -127,7 +225,7 @@ def prepare(src: str, out: str = OUT_DIR, subjects: list[str] | None = None, ima
         raise SystemExit(f"Subjects not found in {src}: {missing}")
     names = subjects or found
 
-    cases = []
+    cases, cache = [], {}
     for side in ("L", "R"):
         centre, ref = atlas_centre(src, side)
         centre = centre.copy()
@@ -137,10 +235,9 @@ def prepare(src: str, out: str = OUT_DIR, subjects: list[str] | None = None, ima
             v = int(np.flatnonzero(ornt[:, 0] == axis)[0])
             centre[v] -= ornt[v, 1] * mm / float(ref.header.get_zooms()[v])
         for s in names:
-            img = nib.load(src / s / f"{s}_{image}_defaced_MNI.nii.gz")
-            lbl = nib.load(src / s / f"{s}_hippolabels_{image}_{side}_MNI.nii.gz")
+            img, lbl = subject_files(src, s, side, resolution, ref, cache, resample)
             if img.shape != ref.shape or not np.allclose(img.affine, ref.affine, atol=1e-3):
-                raise SystemExit(f"{s}: {image} is not on the SPAM atlas grid; crops would be misplaced")
+                raise SystemExit(f"{s}: t1w_{resolution} is not on the SPAM atlas grid; crops would be misplaced")
             name = f"{s}_{side}"
             here = centre
             if centres and name in centres:
@@ -162,19 +259,6 @@ def prepare(src: str, out: str = OUT_DIR, subjects: list[str] | None = None, ima
     return cases
 
 
-def whole_metrics(pred: torch.Tensor, label: torch.Tensor, spacing_mm, nsd_tolerance_mm: float) -> dict:
-    """Dice, NSD and volumes of the whole hippocampus (any label > 0) for one case."""
-    p, y = one_hot((pred > 0).long(), num_classes=2, dim=1), one_hot((label > 0).long(), num_classes=2, dim=1)
-    voxel_ml = float(np.prod(spacing_mm)) / 1000
-    return {
-        "dice": float(compute_dice(p, y, include_background=False, ignore_empty=False)[0, 0]),
-        "nsd": float(compute_surface_dice(p, y, class_thresholds=[nsd_tolerance_mm], include_background=False,
-                                          spacing=list(map(float, spacing_mm)))[0, 0]),
-        "vol_pred_ml": float((pred > 0).sum()) * voxel_ml,
-        "vol_true_ml": float((label > 0).sum()) * voxel_ml,
-    }
-
-
 def largest_piece(pred: np.ndarray) -> tuple[np.ndarray, int]:
     """The prediction with only its largest connected piece (26-neighbour, any label > 0) kept, and the
     number of pieces it had; labels inside the kept piece are unchanged."""
@@ -191,9 +275,7 @@ def predictions(run_dir: str, cases: list[dict]):
     run = Path(run_dir)
     cfg = yaml.safe_load((run / "config.yaml").read_text())
     device = defaults.pick_device()
-    model = build_model(cfg).to(device)
-    model.load_state_dict(torch.load(run / "best.pt", map_location=device, weights_only=True))
-    model.eval()
+    model = ensemble.load(run, device)  # one model, or the folds' averaged probabilities (hippo.ensemble)
     transforms = eval_transforms(cfg["data"].get("normalize", "zscore"))  # the run's own preprocessing
     loader = DataLoader(Dataset([{"image": c["image"], "label": c["label"]} for c in cases], transforms), batch_size=1)
     for case, batch in zip(cases, loader):
@@ -304,10 +386,14 @@ def evaluate(run_dir: str, cases: list[dict], out_dir: str | None = None, keep_l
     summary = {"n_cases": len(rows), "metric": "whole hippocampus (prediction > 0 vs any subfield label)",
                "post_processing": "largest piece only" if keep_largest else "none",
                "box": box}
-    for k in ("dice", "nsd"):
-        vals = np.array([r[k] for r in rows])
-        summary[k] = {"mean": float(vals.mean()), "median": float(np.median(vals)), "std": float(vals.std())}
+    for k in ("dice", "nsd", "hd95"):
+        vals = np.array([r[k] for r in rows])  # HD95 is nan where a prediction is empty
+        summary[k] = {"mean": float(np.nanmean(vals)), "median": float(np.nanmedian(vals)),
+                      "std": float(np.nanstd(vals))}
+    summary["volume"] = {k: v for k, v in summarise(rows).items() if k not in ("dice", "nsd", "hd95")}
     (out / "summary_external.json").write_text(json.dumps(summary, indent=2))
+    tracking.log_results(run, tracking.result_name(run, out), {**summarise(rows)},
+                         {"largest_piece": keep_largest, "box": box, "labels": "whole hippocampus"})
     print(json.dumps(summary, indent=2))
     return summary
 
@@ -315,7 +401,7 @@ def evaluate(run_dir: str, cases: list[dict], out_dir: str | None = None, keep_l
 if __name__ == "__main__":
     p = defaults.make_parser("Evaluate a trained model on external whole-brain MNI data.")
     p.add_argument("--src", required=True, help="External dataset folder (s01/, s02/, ..., SPAM_*_MNI.nii.gz)")
-    p.add_argument("--run", default=defaults.RUN_DIR, help="Run folder with best.pt + config.yaml")
+    p.add_argument("--run", default=defaults.RUN_DIR, help="Run folder with best.pt + config.yaml, or an ensemble folder (hippo.ensemble)")
     p.add_argument("--subjects", nargs="+", help="Only these subjects, e.g. s03 (default: all)")
     p.add_argument("--out", default=OUT_DIR, help="Folder for the cropped cases")
     p.add_argument("--largest-piece", action="store_true",
@@ -326,10 +412,30 @@ if __name__ == "__main__":
     p.add_argument("--msd-crop", action="store_true",
                    help="Crop like MSD: the first prediction's bounding box + MSD training margins, predict again; "
                         f"crops in {MSD_CROP_OUT}, results in <run>/external_msd_crop[_largest]")
+    p.add_argument("--resolution", choices=["standard", "hres"], default="standard",
+                   help="standard = the 1 mm T1 and labels; hres = the separate 0.4 mm MNI T1 and its 0.4 mm labels, "
+                        f"resampled to the 1 mm atlas grid (crops in {HRES_OUT}, results in <run>/external_hres[_largest])")
+    p.add_argument("--resample", choices=RESAMPLE, default="gaussian_linear",
+                   help="With --resolution hres: how the 0.4 mm image is brought to 1 mm (labels are always nearest "
+                        "neighbour). gaussian_linear (default) = Gaussian anti-aliasing + linear; linear = no "
+                        "anti-aliasing; bspline = anti-aliasing + cubic B-spline; area = block average. Other than the "
+                        "default, crops go to data/external_hres_<method> and results to <run>/external_hres_<method>")
     a = p.parse_args()
     if a.recentre and a.msd_crop:
         p.error("choose --recentre or --msd-crop, not both")
-    if a.recentre:
+    if a.resolution == "hres" and (a.recentre or a.msd_crop):
+        p.error("--resolution hres works with the atlas box only (with or without --largest-piece)")
+    if a.resample != "gaussian_linear" and a.resolution != "hres":
+        p.error("--resample only applies to --resolution hres")
+    if a.resolution == "hres":
+        name = hres_name(a.resample)
+        crops = str(Path(HRES_OUT).parent / name) if a.out == OUT_DIR else a.out
+        evaluate(a.run, prepare(a.src, crops, a.subjects, resolution="hres", resample=a.resample),
+                 out_dir=str(Path(a.run) / (name + ("_largest" if a.largest_piece else ""))),
+                 keep_largest=a.largest_piece,
+                 box="atlas; 0.4 mm T1 + labels resampled to 1 mm" + ("" if a.resample == "gaussian_linear"
+                                                                      else f" (image: {a.resample})"))
+    elif a.recentre:
         recentre(a.run, a.src, RECENTRED_OUT if a.out == OUT_DIR else a.out, a.subjects, a.largest_piece)
     elif a.msd_crop:
         msd_crop(a.run, a.src, MSD_CROP_OUT if a.out == OUT_DIR else a.out, a.subjects, a.largest_piece)
