@@ -23,7 +23,7 @@ Hippocampal volumetry is a common measurement in research on memory, ageing, epi
 | Dataset | Role | Contents |
 |---|---|---|
 | [MSD Task04 Hippocampus](http://medicaldecathlon.com/) (CC-BY-SA 4.0) | Train, validation, test | 260 labelled T1 crops (about 35 × 50 × 35 voxels at 1 mm) from Vanderbilt; labels anterior and posterior |
-| [MNI-HISUB25](https://www.nitrc.org/projects/mni-hisub25/) (CC BY-NC-SA 3.0) | External test only | Whole-brain 3 T T1 of 25 healthy adults; manual subfield labels of both hippocampi (50 hippocampi) |
+| [MNI-HISUB25](https://www.nitrc.org/projects/mni-hisub25/) (CC BY-NC-SA 3.0) | External test only | Whole-brain 3 T T1 of 25 healthy adults; manual subfield labels of both hippocampi (50 hippocampi). Evaluated on **T1 only, at 1 mm in MNI space** (the dataset's standard T1 and its 1 mm labels, matching MSD's 1 mm T1 input); its T2 and 0.4–0.6 mm high-resolution scans are not used |
 | ASHS-PMC-T1 | Independent second opinion | Automatic anterior/posterior labels for 2 external subjects (4 hippocampi) |
 
 - **Why MSD:** its small crops train on a small GPU, and it has anterior/posterior labels. The cost: its labels leave out the thin inner part of the hippocampus.
